@@ -142,29 +142,102 @@ export const getMyOrders = async (req: AuthRequest, res: Response) => {
   }
 };
 
-export const getAllOrders = async (_req: AuthRequest, res: Response) => {
+export const getAllOrders = async (req: AuthRequest, res: Response) => {
   try {
-    const orders = await prisma.order.findMany({
-      include: {
-        user: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 10));
+    const search =
+      typeof req.query.search === "string" ? req.query.search.trim() : "";
+    const status =
+      typeof req.query.status === "string"
+        ? req.query.status.toUpperCase()
+        : "ALL";
+    const allowedStatuses = ["PENDING", "CONFIRMED", "DELIVERED", "CANCELLED"];
+
+    const where: {
+      status?: "PENDING" | "CONFIRMED" | "DELIVERED" | "CANCELLED";
+      OR?: Array<
+        | { id: number }
+        | { phone: { contains: string; mode: "insensitive" } }
+        | { shippingAddress: { contains: string; mode: "insensitive" } }
+        | {
+            user: {
+              OR: Array<
+                | { name: { contains: string; mode: "insensitive" } }
+                | { email: { contains: string; mode: "insensitive" } }
+              >;
+            };
+          }
+      >;
+    } = {};
+
+    if (allowedStatuses.includes(status)) {
+      where.status = status as
+        | "PENDING"
+        | "CONFIRMED"
+        | "DELIVERED"
+        | "CANCELLED";
+    }
+
+    if (search) {
+      const numericId = Number(search);
+      const searchFilters: typeof where.OR = [];
+
+      if (Number.isInteger(numericId) && numericId > 0) {
+        searchFilters.push({ id: numericId });
+      }
+
+      searchFilters.push(
+        { phone: { contains: search, mode: "insensitive" } },
+        { shippingAddress: { contains: search, mode: "insensitive" } },
+        {
+          user: {
+            OR: [
+              { name: { contains: search, mode: "insensitive" } },
+              { email: { contains: search, mode: "insensitive" } },
+            ],
           },
         },
-        items: {
-          include: {
-            medicine: true,
+      );
+
+      where.OR = searchFilters;
+    }
+
+    const [orders, total] = await prisma.$transaction([
+      prisma.order.findMany({
+        where,
+        include: {
+          user: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+            },
+          },
+          items: {
+            include: {
+              medicine: true,
+            },
           },
         },
-      },
-      orderBy: {
-        createdAt: "desc",
+        orderBy: {
+          createdAt: "desc",
+        },
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      prisma.order.count({ where }),
+    ]);
+
+    return res.status(200).json({
+      orders,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.ceil(total / limit),
       },
     });
-
-    return res.status(200).json(orders);
   } catch (error) {
     console.error("Get all orders error:", error);
 
@@ -197,6 +270,9 @@ export const updateOrderStatus = async (req: AuthRequest, res: Response) => {
       where: {
         id: orderId,
       },
+      include: {
+        items: true,
+      },
     });
 
     if (!existingOrder) {
@@ -205,13 +281,36 @@ export const updateOrderStatus = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    const updatedOrder = await prisma.order.update({
-      where: {
-        id: orderId,
-      },
-      data: {
-        status,
-      },
+    const allowedTransitions: Record<string, string[]> = {
+      PENDING: ["PENDING", "CONFIRMED", "CANCELLED"],
+      CONFIRMED: ["CONFIRMED", "DELIVERED", "CANCELLED"],
+      DELIVERED: ["DELIVERED"],
+      CANCELLED: ["CANCELLED"],
+    };
+
+    if (!allowedTransitions[existingOrder.status].includes(status)) {
+      return res.status(409).json({
+        message: `Cannot change order status from ${existingOrder.status} to ${status}`,
+      });
+    }
+
+    const updatedOrder = await prisma.$transaction(async (tx) => {
+      if (existingOrder.status !== "CANCELLED" && status === "CANCELLED") {
+        for (const item of existingOrder.items) {
+          await tx.medicine.update({
+            where: { id: item.medicineId },
+            data: { stock: { increment: item.quantity } },
+          });
+        }
+      }
+
+      return tx.order.update({
+        where: {
+          id: orderId,
+        },
+        data: {
+          status,
+        },
       include: {
         user: {
           select: {
@@ -226,6 +325,7 @@ export const updateOrderStatus = async (req: AuthRequest, res: Response) => {
           },
         },
       },
+    });
     });
 
     return res.status(200).json({
